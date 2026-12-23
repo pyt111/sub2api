@@ -8,24 +8,31 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
 type openAIQuotaWorkflowStub struct {
-	resetResult *service.OpenAIQuotaResetResult
-	resetErr    error
-	queryResult *service.OpenAIQuotaUsage
-	queryErr    error
-	cacheErr    error
+	resetResult        *service.OpenAIQuotaResetResult
+	resetErr           error
+	queryResult        *service.OpenAIQuotaUsage
+	queryErr           error
+	cacheErr           error
+	creditsCacheErr    error
+	creditsCacheCalls  int
+	cachedCreditsUsage *service.OpenAIQuotaUsage
 
-	resetCalls int
-	queryCalls int
-	cacheCalls int
+	resetCalls   int
+	queryCalls   int
+	refreshCalls int
+	cacheCalls   int
 
 	queryCtxErr error
 	cacheCtxErr error
@@ -42,7 +49,24 @@ func (s *openAIQuotaWorkflowStub) QueryUsage(ctx context.Context, _ int64) (*ser
 	return s.queryResult, s.queryErr
 }
 
+func (s *openAIQuotaWorkflowStub) RefreshUsage(ctx context.Context, accountID int64) (*service.OpenAIQuotaUsage, error) {
+	s.refreshCalls++
+	return s.QueryUsage(ctx, accountID)
+}
+
 func (s *openAIQuotaWorkflowStub) CacheResetCreditsSnapshot(ctx context.Context, _ int64, _ *service.OpenAIRateLimitResetCredits) error {
+	s.cacheCalls++
+	s.cacheCtxErr = ctx.Err()
+	return s.cacheErr
+}
+
+func (s *openAIQuotaWorkflowStub) CacheCreditsSnapshot(_ context.Context, _ int64, usage *service.OpenAIQuotaUsage) error {
+	s.creditsCacheCalls++
+	s.cachedCreditsUsage = usage
+	return s.creditsCacheErr
+}
+
+func (s *openAIQuotaWorkflowStub) CachePostResetSnapshot(ctx context.Context, _ int64, _ *service.OpenAIQuotaUsage) error {
 	s.cacheCalls++
 	s.cacheCtxErr = ctx.Err()
 	return s.cacheErr
@@ -82,8 +106,10 @@ type openAIQuotaResetEnvelope struct {
 }
 
 type openAIQuotaRefreshEnvelope struct {
-	Code int                        `json:"code"`
-	Data openAIQuotaRefreshResponse `json:"data"`
+	Code     int                        `json:"code"`
+	Data     openAIQuotaRefreshResponse `json:"data"`
+	Reason   string                     `json:"reason"`
+	Metadata map[string]string          `json:"metadata"`
 }
 
 func performOpenAIQuotaResetRequest(t *testing.T, handler *OpenAIOAuthHandler) (int, openAIQuotaResetEnvelope) {
@@ -215,7 +241,7 @@ func TestOpenAIResetQuota_RecoveryFailureStopsWorkflow(t *testing.T) {
 	status, envelope := performOpenAIQuotaResetRequest(t, handler)
 
 	require.Equal(t, http.StatusOK, status)
-	require.Equal(t, openAIQuotaResetWarningAccountRecoveryFailed, envelope.Data.WarningCode)
+	require.Equal(t, service.OpenAIQuotaResetWarningAccountRecoveryFailed, envelope.Data.WarningCode)
 	require.False(t, envelope.Data.AccountStateRecovered)
 	require.False(t, envelope.Data.CacheRefreshed)
 	require.Nil(t, envelope.Data.Quota)
@@ -237,7 +263,7 @@ func TestOpenAIResetQuota_MissingRecovererReportsRecoveryFailure(t *testing.T) {
 	status, envelope := performOpenAIQuotaResetRequest(t, handler)
 
 	require.Equal(t, http.StatusOK, status)
-	require.Equal(t, openAIQuotaResetWarningAccountRecoveryFailed, envelope.Data.WarningCode)
+	require.Equal(t, service.OpenAIQuotaResetWarningAccountRecoveryFailed, envelope.Data.WarningCode)
 	require.False(t, envelope.Data.AccountStateRecovered)
 	require.Zero(t, quota.queryCalls)
 	require.Zero(t, adminService.calls)
@@ -260,7 +286,7 @@ func TestOpenAIResetQuota_QueryFailureStillRecoversAndReturnsAccount(t *testing.
 	status, envelope := performOpenAIQuotaResetRequest(t, handler)
 
 	require.Equal(t, http.StatusOK, status)
-	require.Equal(t, openAIQuotaResetWarningCacheRefreshFailed, envelope.Data.WarningCode)
+	require.Equal(t, service.OpenAIQuotaResetWarningCacheRefreshFailed, envelope.Data.WarningCode)
 	require.True(t, envelope.Data.AccountStateRecovered)
 	require.False(t, envelope.Data.CacheRefreshed)
 	require.Nil(t, envelope.Data.Quota)
@@ -285,7 +311,7 @@ func TestOpenAIResetQuota_CacheFailureStillRecoversAndReturnsAccount(t *testing.
 	status, envelope := performOpenAIQuotaResetRequest(t, handler)
 
 	require.Equal(t, http.StatusOK, status)
-	require.Equal(t, openAIQuotaResetWarningCacheRefreshFailed, envelope.Data.WarningCode)
+	require.Equal(t, service.OpenAIQuotaResetWarningCacheRefreshFailed, envelope.Data.WarningCode)
 	require.True(t, envelope.Data.AccountStateRecovered)
 	require.False(t, envelope.Data.CacheRefreshed)
 	require.Nil(t, envelope.Data.Quota)
@@ -307,7 +333,7 @@ func TestOpenAIResetQuota_AccountRefreshFailureReportsRecoveredState(t *testing.
 	status, envelope := performOpenAIQuotaResetRequest(t, handler)
 
 	require.Equal(t, http.StatusOK, status)
-	require.Equal(t, openAIQuotaResetWarningAccountRefreshFailed, envelope.Data.WarningCode)
+	require.Equal(t, service.OpenAIQuotaResetWarningAccountRefreshFailed, envelope.Data.WarningCode)
 	require.True(t, envelope.Data.CacheRefreshed)
 	require.True(t, envelope.Data.AccountStateRecovered)
 	require.NotNil(t, envelope.Data.Quota)
@@ -331,7 +357,7 @@ func TestOpenAIResetQuota_CacheAndAccountFailureKeepsFirstWarning(t *testing.T) 
 	status, envelope := performOpenAIQuotaResetRequest(t, handler)
 
 	require.Equal(t, http.StatusOK, status)
-	require.Equal(t, openAIQuotaResetWarningCacheRefreshFailed, envelope.Data.WarningCode)
+	require.Equal(t, service.OpenAIQuotaResetWarningCacheRefreshFailed, envelope.Data.WarningCode)
 	require.True(t, envelope.Data.AccountStateRecovered)
 	require.Nil(t, envelope.Data.Account)
 }
@@ -359,6 +385,53 @@ func TestOpenAIResetQuota_PostProcessingSurvivesClientCancellation(t *testing.T)
 	require.NoError(t, quota.queryCtxErr)
 	require.NoError(t, quota.cacheCtxErr)
 	require.Equal(t, 1, adminService.calls)
+}
+
+type quotaReadAutoResetRepo struct {
+	service.AccountRepository
+	evaluations atomic.Int32
+}
+
+func (r *quotaReadAutoResetRepo) GetByID(context.Context, int64) (*service.Account, error) {
+	r.evaluations.Add(1)
+	return nil, nil
+}
+
+func TestQuotaReadsDoNotScheduleAutoRedemption(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		t.Run(method, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				repo := &quotaReadAutoResetRepo{}
+				worker := service.NewOpenAIQuotaAutoResetService(repo, &service.OpenAIQuotaService{}, nil, &service.IdempotencyCoordinator{}, nil, nil, nil)
+				worker.Start()
+				defer worker.Stop()
+				quota := successfulOpenAIQuotaWorkflowStub()
+				handler := &OpenAIOAuthHandler{quotaService: quota}
+				if method == http.MethodPost {
+					status, envelope := performOpenAIQuotaRefreshRequest(t, handler)
+					require.Equal(t, http.StatusOK, status)
+					require.True(t, envelope.Data.CachePersisted)
+					require.Equal(t, 1, quota.creditsCacheCalls)
+				} else {
+					rec := httptest.NewRecorder()
+					c, _ := gin.CreateTestContext(rec)
+					c.Request = httptest.NewRequest(http.MethodGet, "/admin/openai/accounts/42/quota", nil)
+					c.Params = gin.Params{{Key: "id", Value: "42"}}
+					handler.QueryQuota(c)
+					require.Equal(t, http.StatusOK, rec.Code)
+					require.Zero(t, quota.cacheCalls)
+				}
+				synctest.Wait()
+				require.Equal(t, 1, quota.queryCalls)
+				require.Zero(t, quota.resetCalls)
+				require.Zero(t, repo.evaluations.Load(), "a quota read must not enqueue an automatic reset")
+				worker.Notify(42)
+				synctest.Wait()
+				require.EqualValues(t, 1, repo.evaluations.Load(), "the background worker is still active")
+			})
+		})
+	}
 }
 
 func TestOpenAIRefreshQuota_PersistsSnapshot(t *testing.T) {
@@ -404,6 +477,34 @@ func TestOpenAIRefreshQuota_PersistFailureStillReturnsUsage(t *testing.T) {
 	require.Equal(t, 1, quota.cacheCalls)
 }
 
+func TestOpenAIRefreshQuota_CreditsPersistIndependently(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		resetErr   error
+		creditsErr error
+	}{
+		{name: "both saved"},
+		{name: "reset details missing", resetErr: errors.New("missing expirations")},
+		{name: "points cache failed", creditsErr: errors.New("write failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			quota := successfulOpenAIQuotaWorkflowStub()
+			balance := "1250.75"
+			quota.queryResult.Credits = &service.OpenAICredits{HasCredits: true, Balance: &balance}
+			quota.cacheErr = tc.resetErr
+			quota.creditsCacheErr = tc.creditsErr
+			status, envelope := performOpenAIQuotaRefreshRequest(t, &OpenAIOAuthHandler{quotaService: quota})
+			require.Equal(t, http.StatusOK, status)
+			require.Equal(t, tc.resetErr == nil, envelope.Data.CachePersisted)
+			require.Equal(t, tc.creditsErr == nil, envelope.Data.CreditsCachePersisted)
+			require.Equal(t, quota.queryResult.Credits, envelope.Data.Credits)
+			require.Equal(t, quota.queryResult, quota.cachedCreditsUsage)
+			require.Equal(t, 1, quota.creditsCacheCalls)
+			require.Zero(t, quota.resetCalls)
+		})
+	}
+}
+
 // An empty-but-successful upstream read must not be dereferenced blindly.
 func TestOpenAIQuotaEmptyUsageIsHandledWithoutPanic(t *testing.T) {
 	t.Run("refresh reports an internal error", func(t *testing.T) {
@@ -435,11 +536,25 @@ func TestOpenAIQuotaEmptyUsageIsHandledWithoutPanic(t *testing.T) {
 		status, envelope := performOpenAIQuotaResetRequest(t, handler)
 
 		require.Equal(t, http.StatusOK, status)
-		require.Equal(t, openAIQuotaResetWarningCacheRefreshFailed, envelope.Data.WarningCode)
+		require.Equal(t, service.OpenAIQuotaResetWarningCacheRefreshFailed, envelope.Data.WarningCode)
 		require.True(t, envelope.Data.AccountStateRecovered)
 		require.NotNil(t, envelope.Data.Account)
 		require.Zero(t, quota.cacheCalls)
 	})
+}
+
+func TestOpenAIRefreshQuota_ReportsRevokedCredentialOwner(t *testing.T) {
+	quota := &openAIQuotaWorkflowStub{
+		queryErr: infraerrors.New(http.StatusUnauthorized, "OPENAI_QUOTA_UPSTREAM_ERROR", "Token revoked (401)").
+			WithMetadata(map[string]string{"account_error_id": "42"}),
+	}
+	status, envelope := performOpenAIQuotaRefreshRequest(t, &OpenAIOAuthHandler{quotaService: quota})
+	require.Equal(t, http.StatusUnauthorized, status)
+	require.Equal(t, "OPENAI_QUOTA_UPSTREAM_ERROR", envelope.Reason)
+	require.Equal(t, "42", envelope.Metadata["account_error_id"])
+	require.Equal(t, 1, quota.refreshCalls)
+	require.Zero(t, quota.creditsCacheCalls)
+	require.Zero(t, quota.cacheCalls)
 }
 
 func TestOpenAIRefreshQuota_QueryFailureIsReported(t *testing.T) {
@@ -452,6 +567,7 @@ func TestOpenAIRefreshQuota_QueryFailureIsReported(t *testing.T) {
 	status, _ := performOpenAIQuotaRefreshRequest(t, handler)
 
 	require.Equal(t, http.StatusInternalServerError, status)
+	require.Equal(t, 1, quota.refreshCalls)
 	require.Equal(t, 1, quota.queryCalls)
 	require.Zero(t, quota.cacheCalls)
 }

@@ -15,6 +15,7 @@ import (
 
 type adminUsageRepoCapture struct {
 	service.UsageLogRepository
+	listResult   *pagination.PaginationResult
 	listParams   pagination.PaginationParams
 	listFilters  usagestats.UsageLogFilters
 	statsFilters usagestats.UsageLogFilters
@@ -23,6 +24,9 @@ type adminUsageRepoCapture struct {
 func (s *adminUsageRepoCapture) ListWithFilters(ctx context.Context, params pagination.PaginationParams, filters usagestats.UsageLogFilters) ([]service.UsageLog, *pagination.PaginationResult, error) {
 	s.listParams = params
 	s.listFilters = filters
+	if s.listResult != nil {
+		return []service.UsageLog{}, s.listResult, nil
+	}
 	return []service.UsageLog{}, &pagination.PaginationResult{
 		Total:    0,
 		Page:     params.Page,
@@ -44,6 +48,29 @@ func newAdminUsageRequestTypeTestRouter(repo *adminUsageRepoCapture) *gin.Engine
 	router.GET("/admin/usage", handler.List)
 	router.GET("/admin/usage/stats", handler.Stats)
 	return router
+}
+
+func TestAdminUsageListDistinguishesIdenticalFastAndExactTotals(t *testing.T) {
+	repo := &adminUsageRepoCapture{listResult: &pagination.PaginationResult{Total: 21, TotalIsLowerBound: true}}
+	router := newAdminUsageRequestTypeTestRouter(repo)
+	for _, exact := range []bool{false, true} {
+		path := "/admin/usage?page=1&page_size=20"
+		if exact {
+			path += "&exact_total=true"
+			repo.listResult.TotalIsLowerBound = false
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Equal(t, exact, repo.listFilters.ExactTotal)
+		require.Contains(t, rec.Body.String(), `"total":21`)
+		require.Contains(t, rec.Body.String(), `"pages":2`)
+		if exact {
+			require.NotContains(t, rec.Body.String(), `"total_is_lower_bound"`)
+		} else {
+			require.Contains(t, rec.Body.String(), `"total_is_lower_bound":true`)
+		}
+	}
 }
 
 func TestAdminUsageListRequestTypePriority(t *testing.T) {
@@ -89,6 +116,32 @@ func TestAdminUsageListInvalidStream(t *testing.T) {
 	router := newAdminUsageRequestTypeTestRouter(repo)
 
 	req := httptest.NewRequest(http.MethodGet, "/admin/usage?stream=bad", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestAdminUsageListNativeCompactionFilter(t *testing.T) {
+	repo := &adminUsageRepoCapture{}
+	router := newAdminUsageRequestTypeTestRouter(repo)
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/usage?request_type=stream&native_compaction_v2=true", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.NotNil(t, repo.listFilters.RequestType)
+	require.Equal(t, int16(service.RequestTypeStream), *repo.listFilters.RequestType)
+	require.NotNil(t, repo.listFilters.NativeCompactionV2)
+	require.True(t, *repo.listFilters.NativeCompactionV2)
+}
+
+func TestAdminUsageListInvalidNativeCompactionFilter(t *testing.T) {
+	repo := &adminUsageRepoCapture{}
+	router := newAdminUsageRequestTypeTestRouter(repo)
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/usage?native_compaction_v2=oops", nil)
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 
@@ -142,6 +195,19 @@ func TestAdminUsageStatsRequestTypePriority(t *testing.T) {
 	require.NotNil(t, repo.statsFilters.RequestType)
 	require.Equal(t, int16(service.RequestTypeStream), *repo.statsFilters.RequestType)
 	require.Nil(t, repo.statsFilters.Stream)
+}
+
+func TestAdminUsageStatsNativeCompactionFilter(t *testing.T) {
+	repo := &adminUsageRepoCapture{}
+	router := newAdminUsageRequestTypeTestRouter(repo)
+
+	req := httptest.NewRequest(http.MethodGet, "/admin/usage/stats?native_compaction_v2=true", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.NotNil(t, repo.statsFilters.NativeCompactionV2)
+	require.True(t, *repo.statsFilters.NativeCompactionV2)
 }
 
 func TestAdminUsageStatsUsesRequestedModelForDisplayModelFilter(t *testing.T) {

@@ -213,6 +213,14 @@ func TestGrokMonitorConfiguration(t *testing.T) {
 	}
 }
 
+// ollama_cloud 探活适配器与 OpenAI Chat 同构：replace 模式的请求体同样必须带 messages，
+// 否则保存成功后每次探活都失败。
+func TestValidateReplaceRequestBody_OllamaCloudRequiresMessages(t *testing.T) {
+	if err := validateReplaceRequestBody(MonitorProviderOllamaCloud, MonitorAPIModeChatCompletions, map[string]any{}); err == nil {
+		t.Fatal("ollama_cloud replace-mode body should require messages")
+	}
+}
+
 func TestRunCheckForModel_Grok_DefaultChatRequest(t *testing.T) {
 	h := &openAICaptureHandler{}
 	endpoint := setupFakeOpenAI(t, h)
@@ -276,6 +284,17 @@ func TestRunCheckForModel_Grok_RedactsXAIKeyFromUpstreamBody(t *testing.T) {
 	}
 	if !strings.Contains(res.Message, "xai-***REDACTED***") {
 		t.Fatalf("Grok error message should contain redaction marker, got %q", res.Message)
+	}
+}
+
+func TestSanitizeErrorMessage_RedactsGeminiAuthKey(t *testing.T) {
+	authKey := "AQ." + "Ab" + strings.Repeat("Xy9_-z", 8)
+	got := sanitizeErrorMessage(`{"error":{"message":"API key not valid: ` + authKey + `"}}`)
+	if strings.Contains(got, authKey) {
+		t.Fatalf("Gemini auth key leaked: %q", got)
+	}
+	if !strings.Contains(got, "AQ.***REDACTED***") {
+		t.Fatalf("expected redaction marker, got %q", got)
 	}
 }
 
@@ -496,5 +515,28 @@ func TestValidateChallenge_AnthropicTextAfterThinking(t *testing.T) {
 
 	if !validateChallenge(respText, "2") {
 		t.Fatalf("validateChallenge(%q, %q) = false, want true", respText, "2")
+	}
+}
+
+func TestGeminiMonitorBodyIncludesExplicitUserRole(t *testing.T) {
+	adapter := providerAdapters[MonitorProviderGemini]
+	body, err := adapter.buildBody("gemini-3.6-flash", "Reply with only 7.")
+	if err != nil {
+		t.Fatalf("buildBody() error = %v", err)
+	}
+
+	var payload struct {
+		Contents []struct {
+			Role string `json:"role"`
+		} `json:"contents"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("Unmarshal() error = %v", err)
+	}
+	if len(payload.Contents) != 1 {
+		t.Fatalf("contents length = %d, want 1", len(payload.Contents))
+	}
+	if payload.Contents[0].Role != "user" {
+		t.Fatalf("contents[0].role = %q, want user", payload.Contents[0].Role)
 	}
 }

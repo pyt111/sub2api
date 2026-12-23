@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
@@ -17,31 +18,35 @@ import (
 // 变成中间某条，cache_control 还挂着就导致"前缀签名变化"，破坏缓存命中。
 // 统一由代理重新打断点（addMessageCacheBreakpoints）才能在多轮间稳定。
 func stripMessageCacheControl(body []byte) []byte {
-	messages := gjson.GetBytes(body, "messages")
+	if len(body) == 0 {
+		return body
+	}
+	messages := parseRawJSONView(body).Get("messages")
 	if !messages.IsArray() {
 		return body
 	}
-	msgIdx := -1
+	var edits []jsonSpanEdit
 	messages.ForEach(func(_, msg gjson.Result) bool {
-		msgIdx++
 		content := msg.Get("content")
 		if !content.IsArray() {
 			return true
 		}
-		blockIdx := -1
 		content.ForEach(func(_, block gjson.Result) bool {
-			blockIdx++
-			if !block.Get("cache_control").Exists() {
+			if !block.IsObject() || !block.Get("cache_control").Exists() {
 				return true
 			}
-			path := fmt.Sprintf("messages.%d.content.%d.cache_control", msgIdx, blockIdx)
-			if next, err := sjson.DeleteBytes(body, path); err == nil {
-				body = next
+			if cleaned, err := sjson.Delete(block.Raw, "cache_control"); err == nil && cleaned != block.Raw {
+				if edit, ok := newJSONSpanEdit(block, cleaned); ok {
+					edits = append(edits, edit)
+				}
 			}
 			return true
 		})
 		return true
 	})
+	if out, ok := applyJSONSpanEdits(body, edits); ok {
+		return out
+	}
 	return body
 }
 
@@ -157,5 +162,8 @@ func injectCacheControlOnLastContentBlock(body []byte, idx int, msg *gjson.Resul
 // mustJSONString 把一个 Go string 序列化为合法 JSON string（含引号），
 // 用于 sjson.SetRawBytes 场景下手工拼 JSON。
 func mustJSONString(s string) string {
-	return fmt.Sprintf("%q", s)
+	// Go string quoting can emit non-JSON escapes such as \x7f or \a.
+	// Marshaling a string cannot fail.
+	encoded, _ := json.Marshal(s)
+	return string(encoded)
 }

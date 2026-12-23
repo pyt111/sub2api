@@ -36,6 +36,7 @@ const (
 type BatchImageAccountSelectionRepository interface {
 	GetByID(ctx context.Context, id int64) (*Account, error)
 	ListSchedulableByPlatform(ctx context.Context, platform string) ([]Account, error)
+	ListSchedulableUngroupedByPlatform(ctx context.Context, platform string) ([]Account, error)
 	ListSchedulableByGroupIDAndPlatform(ctx context.Context, groupID int64, platform string) ([]Account, error)
 }
 
@@ -233,6 +234,9 @@ func (s *BatchImagePublicService) Submit(ctx context.Context, owner BatchImageOw
 
 	provider, account, err := s.selectProviderAndAccount(ctx, owner, normalized.Provider, normalized.Model)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkAccountModerationHook(ctx, account.ID); err != nil {
 		return nil, err
 	}
 	pricingSnapshot, err := s.resolvePricingSnapshot(ctx, owner, normalized, provider.Name(), account)
@@ -944,9 +948,10 @@ func (s *BatchImagePublicService) selectProviderAndAccount(ctx context.Context, 
 		if err != nil {
 			return nil, nil, err
 		}
+		// 与普通账号调度一致：priority 数值越小越优先，同优先级按 ID 排序。
 		sort.SliceStable(accounts, func(i, j int) bool {
 			if accounts[i].Priority != accounts[j].Priority {
-				return accounts[i].Priority > accounts[j].Priority
+				return accounts[i].Priority < accounts[j].Priority
 			}
 			return accounts[i].ID < accounts[j].ID
 		})
@@ -972,6 +977,9 @@ func (s *BatchImagePublicService) listCandidateAccounts(ctx context.Context, gro
 	}
 	if groupID != nil && *groupID > 0 {
 		return s.AccountRepo.ListSchedulableByGroupIDAndPlatform(ctx, *groupID, platform)
+	}
+	if s.Config.SimpleModeGroupIsolationEnabled() {
+		return s.AccountRepo.ListSchedulableUngroupedByPlatform(ctx, platform)
 	}
 	return s.AccountRepo.ListSchedulableByPlatform(ctx, platform)
 }
@@ -1313,6 +1321,7 @@ func defaultBatchImageModelCandidates() []string {
 		"gemini-3.1-flash-image",
 		"gemini-3.1-flash-image-preview",
 		"gemini-3.1-flash-lite-image",
+		"gemini-nano-banana-3",
 	}
 }
 

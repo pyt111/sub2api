@@ -14,6 +14,10 @@ Composite groups can route to these concrete account platforms:
 - OpenAI
 - Antigravity
 - Grok
+- Kimi
+- Zhipu GLM
+- DeepSeek
+- MiniMax
 
 The selected concrete platform is used for account selection, user platform
 quota checks, post-usage billing, ops error platform attribution, channel
@@ -59,6 +63,31 @@ payloads, and apply the configured `upstream_model` before dispatch.
 Codex model manifest requests reuse the existing OpenAI account selection and
 failover path within the Composite group.
 
+Responses WebSocket resolves the first `response.create` model in the
+`responses` route domain (including `any` routes). Only OpenAI and Grok targets
+are supported. The public model remains the admission and response identity;
+the route's upstream model is applied before channel/account mapping. Subsequent
+turns can repeat or omit the public model. Changing it requires reconnecting so
+the gateway can resolve the route and select an account again.
+
+## Custom response when no account can be selected
+
+For the Messages, token counting, Chat Completions, Responses, and Gemini
+generation endpoints, a Composite group may return HTTP 503 when the gateway
+cannot select an account. Create an enabled error passthrough rule on the
+Accounts page to customize the response.
+
+1. Enter `composite_no_available_accounts` as the keyword.
+2. Select a routed platform, or leave Platforms empty to match all platforms.
+   For a cross-platform pool, a rule can match any platform in that request's
+   candidate pool. Rule priority still decides which matching rule wins.
+3. Turn off status and message passthrough. Set the custom status to `429` and
+   enter a message such as “No upstream account is currently available for this
+   model. Please retry later.”
+
+The keyword makes the rule specific to local account selection failures that
+would otherwise return 503. An unmatched request keeps its default response.
+
 ## Built-In Detection
 
 Composite routing detects common public model IDs and provider-prefixed IDs:
@@ -68,6 +97,10 @@ Composite routing detects common public model IDs and provider-prefixed IDs:
 - `gpt-*`, `o*`, `codex-*`, `text-embedding-*`, `dall-e-*`, and
   `openai/*` route to OpenAI.
 - `grok-*` and `xai/grok-*` route to Grok.
+- `kimi-*`, `moonshot-*`, and `k3` route to Kimi.
+- `glm-*` routes to Zhipu GLM.
+- `deepseek-*` routes to DeepSeek.
+- `minimax-*`, `abab*`, and `minimax/*` route to MiniMax.
 
 Unknown or ambiguous model names fail closed with a client error instead of
 guessing a provider.

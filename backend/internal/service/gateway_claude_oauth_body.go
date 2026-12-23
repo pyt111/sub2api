@@ -42,9 +42,8 @@ func (s *GatewayService) replaceModelInBody(body []byte, newModel string) []byte
 }
 
 type claudeOAuthNormalizeOptions struct {
-	injectMetadata          bool
-	metadataUserID          string
-	stripSystemCacheControl bool
+	injectMetadata bool
+	metadataUserID string
 }
 
 // sanitizeSystemText rewrites only the fixed OpenCode identity sentence (if present).
@@ -141,26 +140,32 @@ func deleteJSONPathBytes(body []byte, path string) ([]byte, bool) {
 	return next, true
 }
 
-func normalizeClaudeOAuthSystemBody(body []byte, opts claudeOAuthNormalizeOptions) ([]byte, bool) {
-	sys := gjson.GetBytes(body, "system")
+// normalizeClaudeOAuthSystemBody 只做 system 文本的规范化，**不动 cache_control**。
+//
+// 这里曾经按 opts 剥离客户端打在 system 上的断点。那个动作是「system 必然被整个
+// 重写」时代的配套：内容都搬进 messages 了，残留断点指着空气。system 注入变成
+// 可配置之后前提就没了——注入开启时留在 system 上的断点是我们自己拼的稳定锚点，
+// 注入关闭时它是客户端的缓存意图，两种情形都没有删它的理由。
+// 4 块上限属于上游硬约束，由 enforceCacheControlLimit 在各条出口兜底。
+func normalizeClaudeOAuthSystemBody(body []byte) ([]byte, bool) {
+	if len(body) == 0 {
+		return body, false
+	}
+	sys := parseRawJSONView(body).Get("system")
 	if !sys.Exists() {
 		return body, false
 	}
-
-	out := body
-	modified := false
 
 	switch {
 	case sys.Type == gjson.String:
 		sanitized := sanitizeSystemText(sys.String())
 		if sanitized != sys.String() {
-			if next, ok := setJSONValueBytes(out, "system", sanitized); ok {
-				out = next
-				modified = true
+			if next, ok := setJSONValueBytes(body, "system", sanitized); ok {
+				return next, true
 			}
 		}
 	case sys.IsArray():
-		index := 0
+		var edits []jsonSpanEdit
 		sys.ForEach(func(_, item gjson.Result) bool {
 			if item.Get("type").String() == "text" {
 				textResult := item.Get("text")
@@ -168,27 +173,22 @@ func normalizeClaudeOAuthSystemBody(body []byte, opts claudeOAuthNormalizeOption
 					text := textResult.String()
 					sanitized := sanitizeSystemText(text)
 					if sanitized != text {
-						if next, ok := setJSONValueBytes(out, fmt.Sprintf("system.%d.text", index), sanitized); ok {
-							out = next
-							modified = true
+						if edit, ok := newJSONSpanEdit(textResult, string(appendSJSONString(nil, sanitized))); ok {
+							edits = append(edits, edit)
 						}
 					}
 				}
 			}
-
-			if opts.stripSystemCacheControl && item.Get("cache_control").Exists() {
-				if next, ok := deleteJSONPathBytes(out, fmt.Sprintf("system.%d.cache_control", index)); ok {
-					out = next
-					modified = true
-				}
-			}
-
-			index++
 			return true
 		})
+		if len(edits) > 0 {
+			if next, ok := applyJSONSpanEdits(body, edits); ok {
+				return next, true
+			}
+		}
 	}
 
-	return out, modified
+	return body, false
 }
 
 func ensureClaudeOAuthMetadataUserID(body []byte, userID string) ([]byte, bool) {
@@ -229,7 +229,7 @@ func normalizeClaudeOAuthRequestBody(body []byte, modelID string, opts claudeOAu
 	out := body
 	modified := false
 
-	if next, changed := normalizeClaudeOAuthSystemBody(out, opts); changed {
+	if next, changed := normalizeClaudeOAuthSystemBody(out); changed {
 		out = next
 		modified = true
 	}
@@ -264,7 +264,12 @@ func normalizeClaudeOAuthRequestBody(body []byte, modelID string, opts claudeOAu
 	// temperature：真实 Claude Code CLI 总是发送 temperature（默认 1，客户端可覆盖）。
 	// 之前的实现直接 delete 会导致 payload 缺字段，与真实 CLI 字节级不一致。
 	// 策略：客户端传了什么就透传；没传则补默认 1。
-	if !gjson.GetBytes(out, "temperature").Exists() {
+	// 例外：采样锁定的模型（sonnet-5-5/haiku-5-5）上 temperature+top_p 共存即 400，
+	// 客户端只传 top_p 时不得再补 temperature，否则网关自己制造 400（issue #7919）。
+	samplingLocked := claude.IsSonnet55(modelID) || claude.IsHaiku55(modelID)
+	if !gjson.GetBytes(out, "temperature").Exists() && claude.Claude56ModelID(modelID) == "" &&
+		!claude.IsOpus55(modelID) && !claude.IsFable52(modelID) && !claude.IsMythos52(modelID) &&
+		(!samplingLocked || !gjson.GetBytes(out, "top_p").Exists()) {
 		if next, ok := setJSONValueBytes(out, "temperature", 1); ok {
 			out = next
 			modified = true
@@ -304,8 +309,9 @@ func normalizeClaudeOAuthRequestBody(body []byte, modelID string, opts claudeOAu
 	//   applyToolNameRewriteToBody 同步映射为假名
 	// - 其他形态（auto/any/none）原样透传
 	// 如果 body 里完全没有 tools（空数组），tool_choice 没意义时才删除
-	if !gjson.GetBytes(out, "tools").IsArray() || len(gjson.GetBytes(out, "tools").Array()) == 0 {
-		if gjson.GetBytes(out, "tool_choice").Exists() {
+	toolsResult := gjson.GetBytes(out, "tools")
+	if !toolsResult.IsArray() || !toolsResult.Get("0").Exists() {
+		if !isClaude55SignedThinkingModel(modelID) && gjson.GetBytes(out, "tool_choice").Exists() {
 			if next, ok := deleteJSONPathBytes(out, "tool_choice"); ok {
 				out = next
 				modified = true
@@ -389,13 +395,12 @@ func (s *GatewayService) applyClaudeCodeOAuthMimicryToBody(
 	}
 
 	systemPromptInjectionEnabled, systemPrompt, systemPromptBlocks := s.claudeOAuthSystemPromptInjectionSettings(ctx)
-	systemRewritten := false
 	if systemPromptInjectionEnabled {
+		systemPromptBlocks = claudeOAuthSystemPromptBlocksForModel(model, systemPromptBlocks)
 		body = rewriteSystemForNonClaudeCodeWithPromptBlocks(body, normalizeSystemParam(systemRaw), systemPrompt, systemPromptBlocks)
-		systemRewritten = true
 	}
 
-	normalizeOpts := claudeOAuthNormalizeOptions{stripSystemCacheControl: !systemRewritten}
+	normalizeOpts := claudeOAuthNormalizeOptions{}
 
 	if s.identityService != nil && c != nil && c.Request != nil {
 		if fp, err := s.identityService.GetOrCreateFingerprint(ctx, account.ID, c.Request.Header); err == nil && fp != nil {
@@ -698,6 +703,24 @@ type claudeOAuthSystemPromptBlocksEnvelope struct {
 	Blocks []claudeOAuthSystemPromptBlockConfig `json:"blocks"`
 }
 
+// claudeFableOAuthSystemPromptBlocks keeps the Claude Code identity required by
+// OAuth credentials without the generic CLI expansion block. Fable 5 rejects
+// that expansion upstream with stop_reason=refusal and zero output tokens,
+// while the native billing + identity shape is accepted. Original client
+// system instructions are still migrated into the message history by
+// rewriteSystemForNonClaudeCodeWithPromptBlocks.
+const claudeFableOAuthSystemPromptBlocks = `[
+	{"type":"text","text":"{billing_header}"},
+	{"type":"text","text":"{claude_code_system_prompt}"}
+]`
+
+func claudeOAuthSystemPromptBlocksForModel(model, configured string) string {
+	if isAnthropicFableModel(model) {
+		return claudeFableOAuthSystemPromptBlocks
+	}
+	return configured
+}
+
 func defaultClaudeOAuthExpansionPrompt(expansionPrompt string) string {
 	expansionPrompt = strings.TrimSpace(expansionPrompt)
 	if expansionPrompt == "" {
@@ -751,14 +774,17 @@ func expandClaudeOAuthSystemPromptTextTemplate(body []byte, text string, expansi
 		return "", nil
 	}
 	expansionPrompt = defaultClaudeOAuthExpansionPrompt(expansionPrompt)
-	billingText, err := buildBillingAttributionText(body, claude.CLICurrentVersion)
+	// 同一次展开内只取一次版本号，billing attribution / 指纹 / 占位符三处共用，
+	// 避免运行期版本翻转瞬间取到不同值。
+	cliVersion := claude.EffectiveCLIVersion()
+	billingText, err := buildBillingAttributionText(body, cliVersion)
 	if err != nil {
 		return "", err
 	}
-	fp := computeClaudeCodeFingerprint(body, claude.CLICurrentVersion)
+	fp := computeClaudeCodeFingerprint(body, cliVersion)
 	replacer := strings.NewReplacer(
 		"{billing_header}", billingText,
-		"{cc_version}", claude.CLICurrentVersion,
+		"{cc_version}", cliVersion,
 		"{fp}", fp,
 		"{claude_code_system_prompt}", claudeCodeSystemPrompt,
 		"{claude_code_expansion_prompt}", expansionPrompt,
@@ -970,7 +996,10 @@ type cacheControlPath struct {
 }
 
 func collectCacheControlPaths(body []byte) (invalidThinking []cacheControlPath, messagePaths []string, toolPaths []string, systemPaths []string) {
-	system := gjson.GetBytes(body, "system")
+	// Borrow only during this synchronous scan. Returned paths/logs own their
+	// strings; no result may retain the request body after this function returns.
+	view := openAIWSPayloadStringView(body)
+	system := gjson.Get(view, "system")
 	if system.IsArray() {
 		sysIndex := 0
 		system.ForEach(func(_, item gjson.Result) bool {
@@ -990,7 +1019,7 @@ func collectCacheControlPaths(body []byte) (invalidThinking []cacheControlPath, 
 		})
 	}
 
-	messages := gjson.GetBytes(body, "messages")
+	messages := gjson.Get(view, "messages")
 	if messages.IsArray() {
 		msgIndex := 0
 		messages.ForEach(func(_, msg gjson.Result) bool {
@@ -1018,7 +1047,7 @@ func collectCacheControlPaths(body []byte) (invalidThinking []cacheControlPath, 
 		})
 	}
 
-	tools := gjson.GetBytes(body, "tools")
+	tools := gjson.Get(view, "tools")
 	if tools.IsArray() {
 		toolIndex := 0
 		tools.ForEach(func(_, tool gjson.Result) bool {
@@ -1033,86 +1062,244 @@ func collectCacheControlPaths(body []byte) (invalidThinking []cacheControlPath, 
 	return invalidThinking, messagePaths, toolPaths, systemPaths
 }
 
-// enforceCacheControlLimit 强制执行 cache_control 块数量限制（最多 4 个）
-// 超限时优先移除工具断点，再移除 messages 断点，最后才移除 system 断点。
+var (
+	cacheControlKeyBytes   = []byte(`"cache_control"`)
+	thinkingBlockTypeBytes = []byte(`"thinking"`)
+	cacheTTL1hJSONBytes    = []byte(`"1h"`)
+	jsonUnicodeEscapeBytes = []byte(`\u`)
+)
+
+// enforceCacheControlLimit 让出站 cache_control 满足上游约束：
+// 先执行块数量限制，再修正 TTL 顺序。
+//
+// 大多数请求的 cache_control 块不超过 4 个、没有 thinking 块、也没有 1h TTL，
+// 此时两步都是 no-op。用字节级预检查跳过两次 collectCacheControlPaths 遍历。
+// 预检查只会多算（把请求送回原路径），不会漏判；含 \u 转义的 body 可能把
+// 键名或值写成转义形式，字节匹配看不到，因此直接走原路径。
 func enforceCacheControlLimit(body []byte) []byte {
 	if len(body) == 0 {
 		return body
 	}
-
-	invalidThinking, messagePaths, toolPaths, systemPaths := collectCacheControlPaths(body)
-	out := body
-	modified := false
-
-	// 先清理 thinking 块中的非法 cache_control（thinking 块不支持该字段）
-	for _, item := range invalidThinking {
-		if !gjson.GetBytes(out, item.path).Exists() {
-			continue
+	if bytes.Contains(body, jsonUnicodeEscapeBytes) {
+		return normalizeCacheControlTTLOrder(enforceCacheControlBlockLimit(body))
+	}
+	if !bytes.Contains(body, cacheControlKeyBytes) {
+		return body
+	}
+	if bytes.Count(body, cacheControlKeyBytes) <= maxCacheControlBlocks &&
+		!bytes.Contains(body, thinkingBlockTypeBytes) {
+		if !bytes.Contains(body, cacheTTL1hJSONBytes) {
+			return body
 		}
-		next, ok := deleteJSONPathBytes(out, item.path)
-		if !ok {
-			continue
-		}
-		out = next
-		modified = true
-		logger.LegacyPrintf("service.gateway", "%s", item.log)
+		return normalizeCacheControlTTLOrder(body)
+	}
+	out := enforceCacheControlBlockLimit(body)
+	// Escaped bodies returned earlier, so a missing "1h" literal here is exact:
+	// the TTL walk would find no 1h breakpoint and rewrite nothing, yet it still
+	// costs a full collectCacheControlPaths pass over the body. Deletions above
+	// only remove cache_control keys, so they cannot introduce a 1h breakpoint.
+	if !bytes.Contains(body, cacheTTL1hJSONBytes) {
+		return out
+	}
+	return normalizeCacheControlTTLOrder(out)
+}
+
+type cacheControlTarget struct {
+	parent gjson.Result
+	cc     gjson.Result
+	log    string
+}
+
+func collectCacheControlTargets(root gjson.Result) (invalidThinking, messageTargets, toolTargets, systemTargets []cacheControlTarget) {
+	system := root.Get("system")
+	if system.IsArray() {
+		system.ForEach(func(_, item gjson.Result) bool {
+			if cc := item.Get("cache_control"); cc.Exists() {
+				if item.Get("type").String() == "thinking" {
+					invalidThinking = append(invalidThinking, cacheControlTarget{
+						parent: item,
+						cc:     cc,
+						log:    "[Warning] Removed illegal cache_control from thinking block in system",
+					})
+				} else {
+					systemTargets = append(systemTargets, cacheControlTarget{parent: item, cc: cc})
+				}
+			}
+			return true
+		})
 	}
 
-	count := len(messagePaths) + len(toolPaths) + len(systemPaths)
-	if count <= maxCacheControlBlocks {
-		if modified {
-			return out
-		}
+	messages := root.Get("messages")
+	if messages.IsArray() {
+		msgIndex := 0
+		messages.ForEach(func(_, msg gjson.Result) bool {
+			content := msg.Get("content")
+			if content.IsArray() {
+				contentIndex := 0
+				content.ForEach(func(_, item gjson.Result) bool {
+					if cc := item.Get("cache_control"); cc.Exists() {
+						if item.Get("type").String() == "thinking" {
+							invalidThinking = append(invalidThinking, cacheControlTarget{
+								parent: item,
+								cc:     cc,
+								log:    fmt.Sprintf("[Warning] Removed illegal cache_control from thinking block in messages[%d].content[%d]", msgIndex, contentIndex),
+							})
+						} else {
+							messageTargets = append(messageTargets, cacheControlTarget{parent: item, cc: cc})
+						}
+					}
+					contentIndex++
+					return true
+				})
+			}
+			msgIndex++
+			return true
+		})
+	}
+
+	tools := root.Get("tools")
+	if tools.IsArray() {
+		tools.ForEach(func(_, tool gjson.Result) bool {
+			if cc := tool.Get("cache_control"); cc.Exists() {
+				toolTargets = append(toolTargets, cacheControlTarget{parent: tool, cc: cc})
+			}
+			return true
+		})
+	}
+
+	return invalidThinking, messageTargets, toolTargets, systemTargets
+}
+
+// enforceCacheControlBlockLimit 强制执行 cache_control 块数量限制（最多 4 个）。
+// 顶层 cache_control 对象计入该上限且始终保留；超限时优先移除工具断点，
+// 再移除 messages 断点，最后才移除 system 断点。
+func enforceCacheControlBlockLimit(body []byte) []byte {
+	if len(body) == 0 {
 		return body
 	}
 
-	// 超限：优先从 tools 中移除，再从 messages 中移除，最后才从 system 中移除。
-	remaining := count - maxCacheControlBlocks
-	for i := len(toolPaths) - 1; i >= 0 && remaining > 0; i-- {
-		path := toolPaths[i]
-		if !gjson.GetBytes(out, path).Exists() {
-			continue
+	root := parseRawJSONView(body)
+	invalidThinking, messageTargets, toolTargets, systemTargets := collectCacheControlTargets(root)
+	var edits []jsonSpanEdit
+
+	deleteParentCacheControl := func(parent gjson.Result) bool {
+		if !parent.IsObject() {
+			return false
 		}
-		next, ok := deleteJSONPathBytes(out, path)
+		cleaned, err := sjson.Delete(parent.Raw, "cache_control")
+		if err != nil || cleaned == parent.Raw {
+			return false
+		}
+		edit, ok := newJSONSpanEdit(parent, cleaned)
 		if !ok {
-			continue
+			return false
 		}
-		out = next
-		modified = true
-		remaining--
+		edits = append(edits, edit)
+		return true
 	}
 
-	for _, path := range messagePaths {
-		if remaining <= 0 {
-			break
+	// 先清理 thinking 块中的非法 cache_control（thinking 块不支持该字段）
+	for _, item := range invalidThinking {
+		if deleteParentCacheControl(item.parent) {
+			logger.LegacyPrintf("service.gateway", "%s", item.log)
 		}
-		if !gjson.GetBytes(out, path).Exists() {
-			continue
-		}
-		next, ok := deleteJSONPathBytes(out, path)
-		if !ok {
-			continue
-		}
-		out = next
-		modified = true
-		remaining--
 	}
 
-	for i := len(systemPaths) - 1; i >= 0 && remaining > 0; i-- {
-		path := systemPaths[i]
-		if !gjson.GetBytes(out, path).Exists() {
-			continue
-		}
-		next, ok := deleteJSONPathBytes(out, path)
-		if !ok {
-			continue
-		}
-		out = next
-		modified = true
-		remaining--
+	topLevelCount := 0
+	if root.Get("cache_control").IsObject() {
+		topLevelCount = 1
 	}
 
-	if modified {
+	count := len(messageTargets) + len(toolTargets) + len(systemTargets) + topLevelCount
+	if count > maxCacheControlBlocks {
+		// 超限：优先从 tools 中移除，再从 messages 中移除，最后才从 system 中移除。
+		remaining := count - maxCacheControlBlocks
+		for i := len(toolTargets) - 1; i >= 0 && remaining > 0; i-- {
+			if deleteParentCacheControl(toolTargets[i].parent) {
+				remaining--
+			}
+		}
+		for _, item := range messageTargets {
+			if remaining <= 0 {
+				break
+			}
+			if deleteParentCacheControl(item.parent) {
+				remaining--
+			}
+		}
+		for i := len(systemTargets) - 1; i >= 0 && remaining > 0; i-- {
+			if deleteParentCacheControl(systemTargets[i].parent) {
+				remaining--
+			}
+		}
+	}
+
+	if len(edits) == 0 {
+		return body
+	}
+	if out, ok := applyJSONSpanEdits(body, edits); ok {
+		return out
+	}
+	return body
+}
+
+// normalizeCacheControlTTLOrder raises earlier ephemeral breakpoints to 1h when
+// a later breakpoint uses 1h. Anthropic processes tools, system, then messages,
+// and rejects a ttl=1h breakpoint that follows a 5m one; an omitted ttl means 5m.
+// The mimic path adds its own 5m breakpoints to tools and system, so a client
+// 1h breakpoint in messages would otherwise turn a valid request into a 400.
+//
+// Raising keeps the client's choice. Tokens before a 1h breakpoint are already
+// written at the 1h rate, so the earlier breakpoints add no cache write cost.
+// Requests with a valid order are returned unchanged.
+func normalizeCacheControlTTLOrder(body []byte) []byte {
+	if len(body) == 0 {
+		return body
+	}
+	root := parseRawJSONView(body)
+	_, messageTargets, toolTargets, systemTargets := collectCacheControlTargets(root)
+	type ttlOrderTarget struct {
+		parent gjson.Result
+		cc     gjson.Result
+	}
+	targets := make([]ttlOrderTarget, 0, len(toolTargets)+len(systemTargets)+len(messageTargets)+1)
+	for _, t := range toolTargets {
+		targets = append(targets, ttlOrderTarget{parent: t.parent, cc: t.cc})
+	}
+	for _, t := range systemTargets {
+		targets = append(targets, ttlOrderTarget{parent: t.parent, cc: t.cc})
+	}
+	for _, t := range messageTargets {
+		targets = append(targets, ttlOrderTarget{parent: t.parent, cc: t.cc})
+	}
+	// A top-level cache_control applies to the last cacheable block.
+	if topCC := root.Get("cache_control"); topCC.Exists() {
+		targets = append(targets, ttlOrderTarget{parent: root, cc: topCC})
+	}
+
+	last1h := -1
+	for i, target := range targets {
+		if target.parent.Get("cache_control.ttl").String() == cacheTTLTarget1h {
+			last1h = i
+		}
+	}
+	if last1h < 0 {
+		return body
+	}
+
+	var edits []jsonSpanEdit
+	for _, target := range targets[:last1h+1] {
+		cc := target.cc
+		if cc.Get("type").String() != "ephemeral" || cc.Get("ttl").String() == cacheTTLTarget1h {
+			continue
+		}
+		if rewritten, err := sjson.Set(cc.Raw, "ttl", cacheTTLTarget1h); err == nil && rewritten != cc.Raw {
+			if edit, ok := newJSONSpanEdit(cc, rewritten); ok {
+				edits = append(edits, edit)
+			}
+		}
+	}
+	if out, ok := applyJSONSpanEdits(body, edits); ok {
 		return out
 	}
 	return body
@@ -1120,76 +1307,111 @@ func enforceCacheControlLimit(body []byte) []byte {
 
 // injectAnthropicCacheControlTTL1h 将已有 ephemeral cache_control 块的 ttl 强制写为 1h。
 // 仅修改已经存在的 cache_control，不新增缓存断点。
+//
+// Claude Code compaction requests are written at 5m instead: the conversation is
+// replaced by the summary afterwards, so nothing reads the extra tokens again,
+// and a 5m breakpoint still reads the prefix the main thread wrote at 1h.
 func injectAnthropicCacheControlTTL1h(body []byte) []byte {
+	if isClaudeCodeCompactionRequest(body) {
+		return forceEphemeralCacheControlTTL(body, cacheTTLTarget5m)
+	}
 	return forceEphemeralCacheControlTTL(body, cacheTTLTarget1h)
+}
+
+// claudeCodeCompactPreamble opens the compact prompt of Claude Code 2.1.282 in
+// its full, partial-from and partial-up-to variants, and no other prompt it sends.
+const claudeCodeCompactPreamble = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\n"
+
+// isClaudeCodeCompactionRequest checks the last user message and any system
+// messages after it. During a tool loop the compact prompt can be merged with
+// the tool_result or sent separately in a trailing system message.
+func isClaudeCodeCompactionRequest(body []byte) bool {
+	var closing []gjson.Result
+	gjson.GetBytes(body, "messages").ForEach(func(_, msg gjson.Result) bool {
+		switch msg.Get("role").String() {
+		case "user":
+			closing = append(closing[:0], msg.Get("content"))
+		case "system":
+			if len(closing) > 0 {
+				content := msg.Get("content")
+				if content.Type == gjson.String || content.IsArray() {
+					closing = append(closing, content)
+				}
+			}
+		}
+		return true
+	})
+	for _, content := range closing {
+		if claudeContentHasCompactPrompt(content) {
+			return true
+		}
+	}
+	return false
+}
+
+func claudeContentHasCompactPrompt(content gjson.Result) bool {
+	if content.Type == gjson.String {
+		return strings.HasPrefix(content.Str, claudeCodeCompactPreamble)
+	}
+	found := false
+	content.ForEach(func(_, block gjson.Result) bool {
+		found = block.Get("type").String() == "text" && strings.HasPrefix(block.Get("text").String(), claudeCodeCompactPreamble)
+		return !found
+	})
+	return found
 }
 
 func forceEphemeralCacheControlTTL(body []byte, ttl string) []byte {
 	if len(body) == 0 || ttl == "" {
 		return body
 	}
-	out := body
-	var paths []string
-	addPath := func(path string, value gjson.Result) {
-		cc := value.Get("cache_control")
-		if !cc.Exists() || cc.Get("type").String() != "ephemeral" {
+	root := parseRawJSONView(body)
+	var edits []jsonSpanEdit
+	collectCC := func(cc gjson.Result) {
+		if !cc.Exists() || cc.Get("type").String() != "ephemeral" || cc.Get("ttl").String() == ttl {
 			return
 		}
-		if cc.Get("ttl").String() == ttl {
-			return
+		if rewritten, err := sjson.Set(cc.Raw, "ttl", ttl); err == nil && rewritten != cc.Raw {
+			if edit, ok := newJSONSpanEdit(cc, rewritten); ok {
+				edits = append(edits, edit)
+			}
 		}
-		paths = append(paths, path+".cache_control.ttl")
 	}
 
-	if topCC := gjson.GetBytes(body, "cache_control"); topCC.Exists() && topCC.Get("type").String() == "ephemeral" && topCC.Get("ttl").String() != ttl {
-		paths = append(paths, "cache_control.ttl")
-	}
+	collectCC(root.Get("cache_control"))
 
-	system := gjson.GetBytes(body, "system")
-	if system.IsArray() {
-		idx := -1
+	if system := root.Get("system"); system.IsArray() {
 		system.ForEach(func(_, block gjson.Result) bool {
-			idx++
-			addPath(fmt.Sprintf("system.%d", idx), block)
+			collectCC(block.Get("cache_control"))
 			return true
 		})
 	}
 
-	messages := gjson.GetBytes(body, "messages")
-	if messages.IsArray() {
-		msgIdx := -1
+	if messages := root.Get("messages"); messages.IsArray() {
 		messages.ForEach(func(_, msg gjson.Result) bool {
-			msgIdx++
 			content := msg.Get("content")
 			if !content.IsArray() {
 				return true
 			}
-			contentIdx := -1
 			content.ForEach(func(_, block gjson.Result) bool {
-				contentIdx++
-				addPath(fmt.Sprintf("messages.%d.content.%d", msgIdx, contentIdx), block)
+				collectCC(block.Get("cache_control"))
 				return true
 			})
 			return true
 		})
 	}
 
-	tools := gjson.GetBytes(body, "tools")
-	if tools.IsArray() {
-		idx := -1
+	if tools := root.Get("tools"); tools.IsArray() {
 		tools.ForEach(func(_, tool gjson.Result) bool {
-			idx++
-			addPath(fmt.Sprintf("tools.%d", idx), tool)
+			collectCC(tool.Get("cache_control"))
 			return true
 		})
 	}
 
-	for _, path := range paths {
-		if next, err := sjson.SetBytes(out, path, ttl); err == nil {
-			out = next
-		}
+	if out, ok := applyJSONSpanEdits(body, edits); ok {
+		return out
 	}
-	return out
+	return body
 }
 
 func (s *GatewayService) shouldInjectAnthropicCacheTTL1h(ctx context.Context, account *Account) bool {

@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -13,6 +14,31 @@ import (
 
 // openAICompactSSEKeepaliveKey 存放 body-signal compact 请求的下游 SSE 心跳器。
 const openAICompactSSEKeepaliveKey = "openai_compact_sse_keepalive"
+
+// openAICompactSSEKeepaliveAccountingKey 存放同一请求内所有心跳器共享的累计
+// 注释字节数。/v1/responses 透传路径每次尝试进入流式循环都会新建心跳器并覆盖
+// openAICompactSSEKeepaliveKey，而旧实例写出的注释仍留在底层 writer 的 Size
+// 里；若只扣除当前实例的字节，failover 后的下一次尝试会把上一次尝试的心跳
+// 误判为语义输出，从而放弃换号。
+const openAICompactSSEKeepaliveAccountingKey = "openai_compact_sse_keepalive_accounting"
+
+// openAICompactSSEKeepaliveAccounting 是请求级心跳字节计数，跨心跳器实例共享。
+type openAICompactSSEKeepaliveAccounting struct {
+	bytes atomic.Int64
+}
+
+func (a *openAICompactSSEKeepaliveAccounting) add(n int) {
+	if a != nil && n > 0 {
+		a.bytes.Add(int64(n))
+	}
+}
+
+func (a *openAICompactSSEKeepaliveAccounting) load() int {
+	if a == nil {
+		return 0
+	}
+	return int(a.bytes.Load())
+}
 
 // openAICompactSSEKeepalive 在 compact 上游 unary 等待期间向下游写 SSE 注释行
 // 心跳。上游 /responses/compact 在模型处理期间不发送任何字节（大上下文可长达
@@ -29,11 +55,12 @@ type openAICompactSSEKeepalive struct {
 	writer  gin.ResponseWriter
 	started bool
 	stopped bool
-	// bytes 是心跳已写出的注释字节数。心跳不构成语义响应，handler 的
-	// "Forward 期间是否已写响应"判定（failover 放弃换号的依据）必须扣除
-	// 这部分字节，见 OpenAICompactKeepaliveAdjustedWrittenSize。
-	bytes int
-	stop  chan struct{}
+	// accounting 是本请求所有心跳器已写出的注释字节累计（跨重试/嵌套实例
+	// 共享）。心跳不构成语义响应，handler 的"Forward 期间是否已写响应"判定
+	// （failover 放弃换号的依据）必须扣除这部分字节，见
+	// OpenAICompactKeepaliveAdjustedWrittenSize。
+	accounting *openAICompactSSEKeepaliveAccounting
+	stop       chan struct{}
 }
 
 // StartOpenAICompactSSEKeepalive 为已标记 body-signal 客户端流式的 compact
@@ -43,13 +70,27 @@ type openAICompactSSEKeepalive struct {
 // 响应构造都会先在心跳互斥锁下停拍，未被显式拦截的写回路径（如 Forward
 // 内部的本地拒绝）也不会与心跳 goroutine 产生数据竞争或字节交错。
 func StartOpenAICompactSSEKeepalive(c *gin.Context, interval time.Duration) func() {
-	if c == nil || c.Writer == nil || interval <= 0 || !openAICompactClientWantsStream(c) {
+	if !openAICompactClientWantsStream(c) {
+		return func() {}
+	}
+	return startOpenAISSEKeepalive(c, interval)
+}
+
+// startOpenAISSEKeepalive 是不检查 compact 标记的内部入口，供【已经确定处于
+// SSE 流式上下文】的调用方使用（例如 /v1/responses 透传：进入流式循环时上游
+// 已返回 text/event-stream，SSE 响应头也已设好）。
+//
+// 心跳字节由 OpenAICompactKeepaliveAdjustedWrittenSize 统一排除，因此不会污染
+// "是否已向客户端写出语义响应"的 failover 判定（见 #3887）。
+func startOpenAISSEKeepalive(c *gin.Context, interval time.Duration) func() {
+	if c == nil || c.Writer == nil || interval <= 0 {
 		return func() {}
 	}
 	originalWriter := c.Writer
 	k := &openAICompactSSEKeepalive{
-		writer: originalWriter,
-		stop:   make(chan struct{}),
+		writer:     originalWriter,
+		accounting: openAICompactSSEKeepaliveAccountingFor(c),
+		stop:       make(chan struct{}),
 	}
 	c.Set(openAICompactSSEKeepaliveKey, k)
 	wrappedWriter := &openAICompactKeepaliveWriter{ResponseWriter: originalWriter, k: k}
@@ -104,7 +145,7 @@ func (k *openAICompactSSEKeepalive) beat() bool {
 		k.started = true
 	}
 	n, err := k.writer.Write([]byte(": keepalive\n\n"))
-	k.bytes += n
+	k.accounting.add(n)
 	if err != nil {
 		k.stopped = true
 		return false
@@ -146,7 +187,8 @@ func StopOpenAICompactSSEKeepaliveCommitted(c *gin.Context) bool {
 	}
 	k.mu.Lock()
 	k.markStoppedLocked()
-	committed := k.started
+	// 当前实例未心跳时，前一次尝试（或外层）的心跳器可能已把响应头提交为 200。
+	committed := k.started || k.accounting.load() > 0
 	k.mu.Unlock()
 	return committed
 }
@@ -171,7 +213,7 @@ func OpenAICompactKeepaliveAdjustedWrittenSize(c *gin.Context) int {
 		if k, valid := value.(*openAICompactSSEKeepalive); valid && k != nil {
 			k.mu.Lock()
 			size = k.writer.Size()
-			compactKeepaliveBytes = k.bytes
+			compactKeepaliveBytes = k.accounting.load()
 			k.mu.Unlock()
 		}
 	}
@@ -186,6 +228,19 @@ func OpenAICompactKeepaliveAdjustedWrittenSize(c *gin.Context) int {
 		return real
 	}
 	return -1
+}
+
+// openAICompactSSEKeepaliveAccountingFor 返回本请求共享的心跳字节计数，
+// 首次调用时创建并存入 gin.Context。
+func openAICompactSSEKeepaliveAccountingFor(c *gin.Context) *openAICompactSSEKeepaliveAccounting {
+	if value, ok := c.Get(openAICompactSSEKeepaliveAccountingKey); ok {
+		if accounting, valid := value.(*openAICompactSSEKeepaliveAccounting); valid && accounting != nil {
+			return accounting
+		}
+	}
+	accounting := &openAICompactSSEKeepaliveAccounting{}
+	c.Set(openAICompactSSEKeepaliveAccountingKey, accounting)
+	return accounting
 }
 
 // openAICompactKeepaliveWriter 包装 gin.ResponseWriter：写侧方法先停拍心跳

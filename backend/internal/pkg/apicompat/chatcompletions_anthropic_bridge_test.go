@@ -143,8 +143,25 @@ func TestAnthropicToChatCompletionsRequest_ThinkingDropped(t *testing.T) {
 	out, err := AnthropicToChatCompletionsRequest(req)
 	require.NoError(t, err)
 	require.Len(t, out.Messages, 1)
-	// Only text survives; thinking is dropped
+	// Only text survives. Thinking is dropped because this turn carries no tool
+	// calls — reasoning rides along with tool calls only, matching the
+	// Responses→Chat bridge (see anthropicThinkingToReasoningContent).
 	require.Equal(t, `"answer"`, string(out.Messages[0].Content))
+	require.Empty(t, out.Messages[0].ReasoningContent)
+}
+
+func TestAnthropicToChatCompletionsRequest_ThinkingDisabledOverridesOutputEffort(t *testing.T) {
+	req := &AnthropicRequest{
+		Model:        "gpt-5.6-luna",
+		MaxTokens:    1024,
+		Messages:     []AnthropicMessage{{Role: "user", Content: json.RawMessage(`"Hello"`)}},
+		Thinking:     &AnthropicThinking{Type: "disabled"},
+		OutputConfig: &AnthropicOutputConfig{Effort: "max"},
+	}
+
+	out, err := AnthropicToChatCompletionsRequest(req)
+	require.NoError(t, err)
+	require.Equal(t, "none", out.ReasoningEffort)
 }
 
 func TestAnthropicToChatCompletionsRequest_ToolChoiceAuto(t *testing.T) {
@@ -250,6 +267,43 @@ func TestAnthropicToChatCompletionsRequest_MaxTokensFloor(t *testing.T) {
 	require.Equal(t, minMaxOutputTokens, *out.MaxCompletionTokens)
 }
 
+func TestAnthropicToChatCompletionsRequestWithMinOutputTokens_ConfiguredFloor(t *testing.T) {
+	req := &AnthropicRequest{
+		Model:     "claude-sonnet-4-20250514",
+		MaxTokens: 16,
+		Messages:  []AnthropicMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+	}
+
+	out, err := AnthropicToChatCompletionsRequestWithMinOutputTokens(req, 64)
+	require.NoError(t, err)
+	require.NotNil(t, out.MaxCompletionTokens)
+	require.Equal(t, 64, *out.MaxCompletionTokens)
+}
+
+func TestAnthropicToResponses_ConfiguredMaxTokensFloor(t *testing.T) {
+	for _, input := range []int{16, 64, 127} {
+		req := &AnthropicRequest{
+			Model:     "claude-sonnet-4-20250514",
+			MaxTokens: input,
+			Messages:  []AnthropicMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+		}
+		out, err := AnthropicToResponsesWithMinOutputTokens(req, 16)
+		require.NoError(t, err)
+		require.NotNil(t, out.MaxOutputTokens)
+		require.Equal(t, input, *out.MaxOutputTokens)
+	}
+
+	req := &AnthropicRequest{
+		Model:     "claude-sonnet-4-20250514",
+		MaxTokens: 1,
+		Messages:  []AnthropicMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+	}
+	out, err := AnthropicToResponsesWithMinOutputTokens(req, 16)
+	require.NoError(t, err)
+	require.NotNil(t, out.MaxOutputTokens)
+	require.Equal(t, 16, *out.MaxOutputTokens)
+}
+
 func TestAnthropicToChatCompletionsRequest_ReasoningEffortMapping(t *testing.T) {
 	req := &AnthropicRequest{
 		Model:        "gpt-5.4",
@@ -273,6 +327,62 @@ func TestAnthropicToChatCompletionsRequest_ReasoningEffortDefaultMedium(t *testi
 	out, err := AnthropicToChatCompletionsRequest(req)
 	require.NoError(t, err)
 	require.Equal(t, "medium", out.ReasoningEffort)
+}
+
+func TestAnthropicToChatCompletionsRequest_ServerToolChoice(t *testing.T) {
+	for _, server := range []AnthropicTool{
+		{Type: "code_execution_20250522", Name: "code_execution"},
+		{Type: "code_execution_20250825", Name: "code_execution"},
+		{Type: "code_execution_20260120", Name: "code_execution"},
+		{Type: "code_execution_20260521", Name: "code_execution"},
+		{Type: "web_fetch_20250910", Name: "web_fetch"},
+		{Type: "web_fetch_20260209", Name: "web_fetch"},
+		{Type: "web_fetch_20260309", Name: "web_fetch"},
+		{Type: "web_fetch_20260318", Name: "web_fetch"},
+		{Type: "advisor_20260301", Name: "advisor"},
+		{Type: "tool_search_tool_regex_20251119", Name: "tool_search_tool_regex"},
+		{Type: "tool_search_tool_bm25_20251119", Name: "tool_search_tool_bm25"},
+	} {
+		t.Run(server.Type, func(t *testing.T) {
+			req := &AnthropicRequest{
+				Tools:      []AnthropicTool{server, {Name: "ping"}},
+				ToolChoice: json.RawMessage(`{"type":"tool","name":"` + server.Name + `"}`),
+			}
+			out, err := AnthropicToChatCompletionsRequest(req)
+			require.NoError(t, err)
+			require.Empty(t, out.ToolChoice)
+			require.Len(t, out.Tools, 1)
+			require.Equal(t, "ping", out.Tools[0].Function.Name)
+
+			req.Tools = []AnthropicTool{server}
+			req.ToolChoice = json.RawMessage(`{"type":"any"}`)
+			out, err = AnthropicToChatCompletionsRequest(req)
+			require.NoError(t, err)
+			require.Empty(t, out.Tools)
+			require.Empty(t, out.ToolChoice)
+		})
+	}
+}
+
+func TestAnthropicToChatCompletionsRequest_SchemalessClientTools(t *testing.T) {
+	req := &AnthropicRequest{
+		Tools: []AnthropicTool{
+			{Name: "code_execution"},
+			{Type: "computer_20250124", Name: "computer"},
+			{Type: "bash_20250124", Name: "bash"},
+			{Type: "text_editor_20250728", Name: "str_replace_based_edit_tool"},
+			{Type: "code_execution_custom", Name: "local"},
+		},
+		ToolChoice: json.RawMessage(`{"type":"tool","name":"code_execution"}`),
+	}
+	out, err := AnthropicToChatCompletionsRequest(req)
+	require.NoError(t, err)
+	require.Len(t, out.Tools, len(req.Tools))
+	for i, tool := range out.Tools {
+		require.Equal(t, req.Tools[i].Name, tool.Function.Name)
+		require.JSONEq(t, `{"type":"object","properties":{}}`, string(tool.Function.Parameters))
+	}
+	require.JSONEq(t, `{"type":"function","function":{"name":"code_execution"}}`, string(out.ToolChoice))
 }
 
 func TestAnthropicToChatCompletionsRequest_ServerToolDropped(t *testing.T) {
@@ -674,7 +784,7 @@ func TestDirectBridge_NonStreamingMatchesDoubleConversion(t *testing.T) {
 	direct := ChatCompletionsResponseToAnthropic(resp, "claude-sonnet-4-20250514")
 
 	// Double-conversion bridge
-	responsesResp := ChatCompletionsResponseToResponses(resp, "claude-sonnet-4-20250514", nil, false, nil)
+	responsesResp := ChatCompletionsResponseToResponses(resp, "claude-sonnet-4-20250514", nil, nil, false, nil)
 	double := ResponsesToAnthropic(responsesResp, "claude-sonnet-4-20250514")
 
 	// Compare key fields
@@ -988,7 +1098,7 @@ func TestDirectBridge_NonStreamingMatchesDoubleConversion_CacheWriteTokens(t *te
 
 	direct := ChatCompletionsResponseToAnthropic(resp, "claude-sonnet-4-20250514")
 
-	responsesResp := ChatCompletionsResponseToResponses(resp, "claude-sonnet-4-20250514", nil, false, nil)
+	responsesResp := ChatCompletionsResponseToResponses(resp, "claude-sonnet-4-20250514", nil, nil, false, nil)
 	double := ResponsesToAnthropic(responsesResp, "claude-sonnet-4-20250514")
 
 	require.Equal(t, double.Usage.InputTokens, direct.Usage.InputTokens)
@@ -1058,7 +1168,7 @@ func TestDirectBridge_NonStreamingMatchesDoubleConversion_EmptyChoices(t *testin
 
 	direct := ChatCompletionsResponseToAnthropic(resp, "claude-sonnet-4-20250514")
 
-	responsesResp := ChatCompletionsResponseToResponses(resp, "claude-sonnet-4-20250514", nil, false, nil)
+	responsesResp := ChatCompletionsResponseToResponses(resp, "claude-sonnet-4-20250514", nil, nil, false, nil)
 	double := ResponsesToAnthropic(responsesResp, "claude-sonnet-4-20250514")
 
 	require.Equal(t, AnthropicStopReasonString(double.StopReason), AnthropicStopReasonString(direct.StopReason))
