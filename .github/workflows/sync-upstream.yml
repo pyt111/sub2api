@@ -127,7 +127,7 @@ jobs:
               "UPSTREAM_REPOSITORY": "Wei-Shaw/sub2api",
               "UPSTREAM_RELEASE": tag,
               "UPSTREAM_COMMIT": commit,
-              "CUSTOM_RELEASE": f"{version}-ops.1",
+              "CUSTOM_RELEASE": f"{version}-m",
           }
           path.write_text(
               "".join(f"{key}={value}\n" for key, value in values.items()),

@@ -34,7 +34,7 @@ jobs:
           [[ "$UPSTREAM_REPOSITORY" == "Wei-Shaw/sub2api" ]]
           [[ "$UPSTREAM_RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$UPSTREAM_COMMIT" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$CUSTOM_RELEASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+-ops\.[1-9][0-9]*$ ]]
+          [[ "$CUSTOM_RELEASE" =~ ^[0-9]+\.[0-9]+\.[0-9]+-m$ ]]
           git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
           git fetch --force upstream \
             "refs/tags/${UPSTREAM_RELEASE}:refs/tags/${UPSTREAM_RELEASE}"
@@ -103,3 +103,32 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "源码候选版本：$VERSION"
           echo "候选镜像：${IMAGE_NAME}@${IMAGE_DIGEST}"
+
+      - name: 发布正式 Mali 标签
+        # 仅在已合入 mali 后发布稳定标签。同步分支和 PR 只生成候选镜像，
+        # 避免未验收的官方合并分支覆盖同一个 X.Y.Z-m 标签。
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/mali'
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ steps.candidate.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          formal_image="${IMAGE_NAME}:${VERSION}"
+          source_ref="${IMAGE_NAME}@${IMAGE_DIGEST}"
+          docker buildx imagetools create \
+            --prefer-index=false \
+            --tag "$formal_image" \
+            "$source_ref"
+
+          formal_manifest="$(
+            docker buildx imagetools inspect "$formal_image" \
+              --format '{{json .Manifest}}'
+          )"
+          formal_digest="$(jq -er '.digest | select(test("^sha256:[0-9a-f]{64}$"))' <<< "$formal_manifest")"
+          [[ "$formal_digest" == "$IMAGE_DIGEST" ]] || {
+            echo "正式标签摘要不一致：$formal_image -> $formal_digest，期望 $IMAGE_DIGEST" >&2
+            exit 1
+          }
+          echo "正式镜像：${formal_image}@${formal_digest}"
